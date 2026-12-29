@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 type ProjectContext struct {
@@ -36,6 +38,13 @@ type ProjectContext struct {
 
 	// from project() VERSION or sdkconfig CONFIG_APP_PROJECT_VER
 	ProjectVersion string
+}
+
+type ProjectLoadedMsg ProjectContext
+
+// Re-reads the project, since builds, menuconfig and set-target change it.
+func LoadProjectCmd(projectPath string) tea.Cmd {
+	return func() tea.Msg { return ProjectLoadedMsg(LoadProjectContext(projectPath)) }
 }
 
 func LoadProjectContext(projectPath string) ProjectContext {
@@ -72,8 +81,13 @@ func LoadProjectContext(projectPath string) ProjectContext {
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(projectPath, "sdkconfig.defaults")); err == nil {
+	defaultsPath := filepath.Join(projectPath, "sdkconfig.defaults")
+	if _, err := os.Stat(defaultsPath); err == nil {
 		project.HasSDKDefaults = true
+		// what the first build will use, until sdkconfig exists
+		if target := parseTargetFromSDKConfig(defaultsPath); target != "" && !project.HasSDKConfig {
+			project.Target = target
+		}
 	}
 
 	if info, err := os.Stat(filepath.Join(projectPath, "components")); err == nil && info.IsDir() {

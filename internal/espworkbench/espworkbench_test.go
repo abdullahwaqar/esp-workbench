@@ -487,20 +487,118 @@ func TestValidityLabel(t *testing.T) {
 	}
 }
 
-func TestShellLineQuoting(t *testing.T) {
-	tc := ToolchainEnv{ExportScript: "/home/o'brien/esp-idf/export.sh"}
-	cmd := tc.Command("esptool.py", "--port", "/dev/tty USB0", "it's")
-	if filepath.Base(cmd.Path) != "bash" || cmd.Args[1] != "-c" {
-		t.Fatalf("expected bash -c, got %v", cmd.Args)
+// Writes a fake activation script that puts a fake idf.py on PATH.
+func fakeInstall(t *testing.T, version string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "it's esp") // quoting must survive this
+	tool := filepath.Join(dir, "bin", "idf.py")
+	writeFile(t, tool, []byte("#!/bin/sh\necho \"$FAKE_VERSION $*\"\n"))
+	if err := os.Chmod(tool, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	want := `source '/home/o'\''brien/esp-idf/export.sh' > /dev/null 2>&1 && exec 'esptool.py' '--port' '/dev/tty USB0' 'it'\''s'`
-	if cmd.Args[2] != want {
-		t.Errorf("shell line =\n%s\nwant\n%s", cmd.Args[2], want)
-	}
+	script := filepath.Join(dir, "activate.sh")
+	writeFile(t, script, []byte("echo noise\nexport FAKE_VERSION="+version+"\nexport PATH=\""+filepath.Dir(tool)+":$PATH\"\n"))
+	return script
+}
 
-	plain := ToolchainEnv{}.Command("idf.py", "build")
-	if filepath.Base(plain.Path) == "bash" {
-		t.Error("without an export script the tool should run directly")
+func TestToolchainUsesCapturedEnvironment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("activation scripts need bash")
+	}
+	script := fakeInstall(t, "v9")
+	env, err := captureEnv(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := ToolchainEnv{ExportScript: script, Env: env}
+	out, err := tc.Command("idf.py", "a b", "it's").Output()
+	if err != nil || string(out) != "v9 a b it's\n" {
+		t.Errorf("output = %q, %v", out, err)
+	}
+	if _, err := tc.Command("no-such-tool").Output(); err == nil {
+		t.Error("a missing tool should fail to start")
+	}
+}
+
+// Before: IDF_PATH naming an install that doesn't work ended the search, and
+// EIM installs were never looked at.
+func TestDetectToolchainFallsBackToEIM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("activation scripts need bash")
+	}
+	home, broken := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(broken, "export.sh"), []byte("return 1\n"))
+	older, selected := fakeInstall(t, "v1"), fakeInstall(t, "v2")
+	writeFile(t, filepath.Join(home, ".espressif", "tools", "eim_idf.json"), []byte(
+		`{"idfSelectedId":"b","idfInstalled":[{"id":"a","activationScript":"`+older+`"},{"id":"b","activationScript":"`+selected+`"}]}`))
+	t.Setenv("HOME", home)
+	t.Setenv("IDF_PATH", broken)
+	t.Setenv("IDF_TOOLS_PATH", "")
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	tc := detectToolchain()
+	if tc.Err != nil || tc.ExportScript != selected || !strings.HasPrefix(tc.Version, "v2") {
+		t.Errorf("got script %q version %q err %v, want the selected EIM install", tc.ExportScript, tc.Version, tc.Err)
+	}
+}
+
+func TestParseEnv(t *testing.T) {
+	want := []string{"A=1", "B=x=y"}
+	if got := parseEnv([]byte("A=1\x00PWD=/tmp\x00B=x=y\x00")); !reflect.DeepEqual(got, want) {
+		t.Errorf("NUL separated: %q", got)
+	}
+	if got := parseEnv([]byte("A=1\nSHLVL=2\nB=x=y\n")); !reflect.DeepEqual(got, want) {
+		t.Errorf("newline separated: %q", got)
+	}
+}
+
+func TestParseChipInfo(t *testing.T) {
+	for name, output := range map[string]string{
+		"v4": "Chip is ESP32-S3 (QFN56) (revision v0.2)\nMAC: aa:bb:cc:dd:ee:ff\n",
+		"v5": "Connected to ESP32-S3 on /dev/ttyACM0:\nChip type:          ESP32-S3 (QFN56) (revision v0.2)\nMAC:                aa:bb:cc:dd:ee:ff\n",
+	} {
+		chip, mac := parseChipInfo(output)
+		if chip != "ESP32-S3 (QFN56)" || mac != "aa:bb:cc:dd:ee:ff" {
+			t.Errorf("esptool %s: chip=%q mac=%q", name, chip, mac)
+		}
+	}
+}
+
+// Before: every idle tick probed every port, resetting the boards.
+func TestIdentifyPortsProbesOnlyWhatItMust(t *testing.T) {
+	var probed []string
+	probe := func(port string) (string, string) {
+		probed = append(probed, port)
+		return "ESP32-C6", "mac"
+	}
+	known := []Device{{Port: "ok", ChipType: "ESP32-S3"}, {Port: "busy", ChipType: chipBusy}, {Port: "silent", ChipType: "[TIMEOUT]"}, {Port: "gone"}}
+	got := identifyPorts([]string{"ok", "busy", "silent", "new"}, known, probe)
+	if want := []string{"busy", "new"}; !reflect.DeepEqual(probed, want) {
+		t.Errorf("probed %v, want %v", probed, want)
+	}
+	if len(got) != 4 || got[0].ChipType != "ESP32-S3" || got[1].ChipType != "ESP32-C6" {
+		t.Errorf("devices = %+v", got)
+	}
+	probed = nil
+	identifyPorts([]string{"ok"}, nil, probe)
+	if len(probed) != 1 {
+		t.Error("a manual rescan (nil known) should probe again")
+	}
+}
+
+func TestBuildStepsAreNotErrors(t *testing.T) {
+	if got := classifyLog("[12/900] Building C object esp-idf/log/error.c.obj"); got != LogLevelInfo {
+		t.Errorf("a file called error.c was classified as level %v", got)
+	}
+}
+
+func TestTargetFromSDKConfigDefaults(t *testing.T) {
+	dir := makeProject(t, map[string]string{
+		"CMakeLists.txt": "project(x)\n", "main/": "",
+		"sdkconfig.defaults": "CONFIG_IDF_TARGET=\"esp32c3\"\n",
+	})
+	if got := LoadProjectContext(dir).Target; got != "esp32-c3" {
+		t.Errorf("target = %q, want esp32-c3 from sdkconfig.defaults", got)
 	}
 }
 

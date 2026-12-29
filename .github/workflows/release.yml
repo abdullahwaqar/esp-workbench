@@ -30,8 +30,11 @@ jobs:
 
             - uses: actions/setup-go@v5
               with:
-                  go-version: "1.22"
+                  go-version-file: go.mod
                   cache: true
+
+            - name: test
+              run: go test ./...
 
             - name: set version vars
               run: |

@@ -2,6 +2,8 @@
 
 BINARY_NAME=esp-workbench
 BINARY_PATH=./bin/$(BINARY_NAME)
+# go install would name the binary after its folder, "app"
+INSTALL_DIR=$(or $(shell go env GOBIN),$(shell go env GOPATH)/bin)
 VERSION?=$(shell git describe --tags --always 2>/dev/null || echo "dev")
 BUILD_TIME=$(shell date -u '+%Y-%m-%d %H:%M:%S')
 GOFLAGS=-ldflags "-X main.Version=$(VERSION) -X 'main.BuildTime=$(BUILD_TIME)'"
@@ -25,10 +27,11 @@ run: build
 	@$(BINARY_PATH)
 
 ## install: Install the binary to GOPATH/bin
-install: build
+install:
 	@echo "installing $(BINARY_NAME)..."
-	@go install $(GOFLAGS) ./cmd/app
-	@echo "installed to $(GOPATH)/bin/$(BINARY_NAME)"
+	@mkdir -p "$(INSTALL_DIR)"
+	@go build $(GOFLAGS) -o "$(INSTALL_DIR)/$(BINARY_NAME)" ./cmd/app
+	@echo "installed to $(INSTALL_DIR)/$(BINARY_NAME)"
 
 ## clean: Remove build artifacts
 clean:

@@ -20,6 +20,10 @@ const (
 	StateMonitoring
 	StateErasing
 	StateReadingPartitions
+	StateCleaning
+	StateConfiguring
+	StateMeasuring
+	StateMerging
 )
 
 func (state AppState) String() string {
@@ -34,6 +38,14 @@ func (state AppState) String() string {
 		return "erasing"
 	case StateReadingPartitions:
 		return "reading partitions"
+	case StateCleaning:
+		return "cleaning"
+	case StateConfiguring:
+		return "configuring"
+	case StateMeasuring:
+		return "measuring size"
+	case StateMerging:
+		return "merging binaries"
 	default:
 		return "idle"
 	}
@@ -90,8 +102,22 @@ type Model struct {
 	// set by a first q while an operation runs; a second q quits
 	quitArmed bool
 
+	// a first esc arms cancelling the running operation, a second does it
+	cancelArmed bool
+	cancelling  bool
+
+	// typing a line to send to the device while the monitor runs
+	typing    bool
+	typedText string
+
 	// waiting for a second, deliberate key before erasing the whole chip
 	eraseConfirm bool
+
+	// project menu (clean, menuconfig, size, ...) and its target list
+	menuMode     bool
+	menuCursor   int
+	targetMode   bool
+	targetCursor int
 
 	// file browser for flashing existing binaries
 	browserMode   bool
@@ -133,25 +159,13 @@ func newModel(project idf.ProjectContext) Model {
 }
 
 func InitialModel(projectPath string) Model {
-	model := newModel(idf.LoadProjectContext(projectPath))
-
-	toolchain := idf.Toolchain()
-	switch {
-	case toolchain.Err != nil:
-		model = model.appendLog(idf.LogLine{Text: toolchain.Err.Error(), Level: idf.LogLevelError})
-	case toolchain.ExportScript != "":
-		model = model.appendLog(idf.LogLine{
-			Text:  "idf.py not on PATH, auto-sourcing " + toolchain.ExportScript,
-			Level: idf.LogLevelWarn,
-		})
-	}
-
-	return model
+	return newModel(idf.LoadProjectContext(projectPath))
 }
 
 func (model Model) Init() tea.Cmd {
 	return tea.Batch(
-		idf.ScanDevicesCmd(),
+		idf.DetectToolchainCmd(),
+		idf.ScanDevicesCmd(nil),
 		idf.TickCmd(),
 		idf.WaitForLog(model.logChannel),
 	)
@@ -173,6 +187,16 @@ func newLogViewport(width, height int) viewport.Model {
 		Right:        key.NewBinding(key.WithDisabled()),
 	}
 	return vp
+}
+
+// Stops whatever is still running. Call it after the program has exited.
+func (model Model) Shutdown() {
+	// nothing reads the log any more; keep it moving so the tool can exit
+	go func() {
+		for range model.logChannel {
+		}
+	}()
+	idf.StopOperation()
 }
 
 func (model Model) isBusy() bool {

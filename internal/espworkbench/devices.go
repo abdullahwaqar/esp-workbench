@@ -5,11 +5,19 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+)
+
+// Shown in place of a chip name when the port couldn't be opened.
+const (
+	chipBusy     = "[BUSY]"
+	chipNoAccess = "[NO ACCESS]"
 )
 
 func scanPorts() []string {
@@ -58,9 +66,10 @@ func probeChip(port string) (chipType string, macAddr string) {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return "[TIMEOUT]", ""
 		case strings.Contains(outputString, "Permission denied"):
-			return "[NO ACCESS]", ""
-		case strings.Contains(outputString, "could not open port"):
-			return "[BUSY]", ""
+			return chipNoAccess, ""
+		case strings.Contains(outputString, "could not open port"),
+			strings.Contains(outputString, "Could not exclusively lock port"):
+			return chipBusy, ""
 		case strings.Contains(outputString, "timeout"):
 			return "[TIMEOUT]", ""
 		default:
@@ -68,16 +77,20 @@ func probeChip(port string) (chipType string, macAddr string) {
 		}
 	}
 
+	return parseChipInfo(string(output))
+}
+
+// esptool v4 prints "Chip is ESP32-S3 (QFN56) (revision v0.2)", v5 prints
+// "Chip type:          ESP32-S3 (QFN56) (revision v0.2)".
+var chipRegex = regexp.MustCompile(`Chip (?:is|type:)\s+(.+)`)
+
+func parseChipInfo(output string) (chipType string, macAddr string) {
 	chipType = "ESP32"
-	for _, line := range strings.Split(string(output), "\n") {
+	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
-		if idx := strings.Index(line, "Chip is "); idx >= 0 {
-			raw := strings.TrimSpace(line[idx+8:])
+		if match := chipRegex.FindStringSubmatch(line); match != nil {
 			// strip "(revision x.y)" suffix — it wraps in narrow panels and adds little value
-			if revIdx := strings.Index(raw, " (revision"); revIdx >= 0 {
-				raw = raw[:revIdx]
-			}
-			chipType = raw
+			chipType, _, _ = strings.Cut(match[1], " (revision")
 		}
 		if idx := strings.Index(line, "MAC: "); idx >= 0 {
 			macAddr = strings.TrimSpace(line[idx+5:])
@@ -86,20 +99,28 @@ func probeChip(port string) (chipType string, macAddr string) {
 	return
 }
 
-func ScanDevicesCmd() tea.Cmd {
+// Lists serial ports and identifies the chip on each. Probing resets the
+// board, so ports already in known keep their earlier result; pass nil to
+// probe everything again.
+func ScanDevicesCmd(known []Device) tea.Cmd {
 	return func() tea.Msg {
-		ports := scanPorts()
-		devices := make([]Device, 0, len(ports))
-		for _, port := range ports {
-			chipType, macAddr := probeChip(port)
-			devices = append(devices, Device{
-				Port:     port,
-				ChipType: chipType,
-				MAC:      macAddr,
-			})
-		}
-		return DevicesScannedMsg(devices)
+		return DevicesScannedMsg(identifyPorts(scanPorts(), known, probeChip))
 	}
+}
+
+func identifyPorts(ports []string, known []Device, probe func(string) (string, string)) []Device {
+	devices := make([]Device, 0, len(ports))
+	for _, port := range ports {
+		index := slices.IndexFunc(known, func(d Device) bool { return d.Port == port })
+		// these two failed before reaching the board, and clear up by themselves
+		if index >= 0 && known[index].ChipType != chipBusy && known[index].ChipType != chipNoAccess {
+			devices = append(devices, known[index])
+			continue
+		}
+		chipType, macAddr := probe(port)
+		devices = append(devices, Device{Port: port, ChipType: chipType, MAC: macAddr})
+	}
+	return devices
 }
 
 func TickCmd() tea.Cmd {

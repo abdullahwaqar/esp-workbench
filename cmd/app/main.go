@@ -69,7 +69,11 @@ func main() {
 		tea.WithAltScreen(),
 	)
 
-	if _, err := program.Run(); err != nil {
+	final, err := program.Run()
+	if model, ok := final.(tuiapp.Model); ok {
+		model.Shutdown()
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

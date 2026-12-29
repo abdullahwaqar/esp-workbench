@@ -85,11 +85,13 @@ func (model Model) viewHeader() string {
 func (model Model) viewStateBadge() string {
 	switch {
 	case model.isBusy():
-		return activeStatusStyle.Render(model.spinner.View() + " " + model.state.String())
+		return activeStatusStyle.Render(model.spinner.View() + " " + model.busyLabel())
 	case model.eraseConfirm:
 		return logWarnStyle.Render("confirm erase")
 	case model.browserConfirm != nil:
 		return logWarnStyle.Render("confirm flash")
+	case model.menuMode:
+		return accentStyle.Render("project")
 	case model.browserMode:
 		return accentStyle.Render("browse")
 	case model.partitionMode:
@@ -97,6 +99,13 @@ func (model Model) viewStateBadge() string {
 	default:
 		return mutedStyle.Render("idle")
 	}
+}
+
+func (model Model) busyLabel() string {
+	if model.cancelling {
+		return "cancelling"
+	}
+	return model.state.String()
 }
 
 // Second header line. Parts are listed most important first and the ones
@@ -279,6 +288,7 @@ var primaryCommands = []commandEntry{
 	{"a", "build + flash", true},
 	{"m", "monitor", true},
 	{"e", "erase flash", true},
+	{"c", "clean, config, size", false},
 	{"x", "flash a binary", false},
 	{"p", "view partitions", true},
 }
@@ -296,6 +306,8 @@ func (model Model) viewCommandPanel(width int, height int) string {
 		return model.viewEraseConfirmPanel(width, height)
 	case model.browserConfirm != nil:
 		return model.viewConfirmPanel(width, height)
+	case model.menuMode:
+		return model.viewMenuPanel(width, height)
 	case model.browserMode:
 		return model.viewBrowserPanel(width, height)
 	case model.partitionMode:
@@ -307,7 +319,10 @@ func (model Model) viewCommandPanel(width int, height int) string {
 
 	primary := make([]string, 0, len(primaryCommands))
 	for _, c := range primaryCommands {
-		disabled := model.isBusy() || (c.needsPort && model.idfPort == "") || (c.key == "b" && !model.project.IsValid)
+		disabled := model.isBusy() || (c.needsPort && model.idfPort == "") || (strings.Contains("bfac", c.key) && !model.project.IsValid)
+		if c.key == "m" && model.state == StateMonitoring {
+			c.desc, disabled = "stop monitor", false
+		}
 		primary = append(primary, renderKeyCommand(c.key, c.desc, disabled))
 	}
 	misc := make([]string, 0, len(miscCommands))
@@ -325,6 +340,7 @@ func (model Model) viewCommandPanel(width int, height int) string {
 		concat(header, []string{""}, primary, []string{"", separatorLine(innerW)}, misc, []string{separatorLine(innerW)}, state),
 		concat(header, primary, []string{separatorLine(innerW)}, misc, []string{separatorLine(innerW)}, state),
 		concat(header, primary, []string{separatorLine(innerW)}, state),
+		concat(header, primary, state),
 	}
 	for _, lines := range candidates {
 		if len(lines) <= innerH {
@@ -739,7 +755,7 @@ func renderKeyCommand(keyName string, description string, isDisabled bool) strin
 func (model Model) viewStateInfo(innerW int) []string {
 	switch {
 	case model.isBusy():
-		return []string{activeStatusStyle.Render(model.spinner.View() + " " + model.state.String())}
+		return []string{activeStatusStyle.Render(model.spinner.View() + " " + model.busyLabel())}
 	case model.lastErr != nil:
 		return []string{
 			logErrorStyle.Render(ansi.Truncate("failed: "+firstLine(model.lastErr), innerW, ellipsis)),
@@ -796,12 +812,29 @@ func (model Model) viewFooter() string {
 		return strings.Join(lines, "\n")
 	}
 
+	if model.typing {
+		hints := mutedStyle.Render(hintSeparator) + keyHint("enter", "send") + mutedStyle.Render(hintSeparator) + keyHint("esc", "stop typing")
+		prompt := "to device › "
+		text := model.typedText + "█"
+		// keep the end of a long line in view, that's where typing happens
+		if over := ansi.StringWidth(text) - (width - ansi.StringWidth(prompt) - lipgloss.Width(hints)); over > 0 {
+			text = ansi.TruncateLeft(text, over+1, ellipsis)
+		}
+		return footerStyle.Render(accentStyle.Render(prompt) + textStyle.Render(text) + hints)
+	}
+
 	var parts []string
 	switch {
+	case model.state == StateMonitoring:
+		parts = []string{keyHint("i", "type to device"), keyHint("m", "stop monitor"), keyHint("tab", "switch panel"), keyHint("q", "quit")}
+	case model.isBusy():
+		parts = []string{keyHint("esc", "cancel"), keyHint("tab", "switch panel"), keyHint("q", "quit")}
 	case model.eraseConfirm:
 		parts = []string{keyHint("enter", "erase flash"), keyHint("esc", "cancel")}
 	case model.browserConfirm != nil:
 		parts = []string{keyHint("enter", "flash it"), keyHint("esc", "back")}
+	case model.menuMode:
+		parts = []string{keyHint("↑↓", "move"), keyHint("enter", "select"), keyHint("esc", "back")}
 	case model.browserMode:
 		parts = []string{keyHint("↑↓", "move"), keyHint("enter", "open / select"), keyHint("bksp", "up"), keyHint("esc", "close")}
 	case model.partitionMode:

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -34,7 +35,9 @@ func (model Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 	case idf.PartitionsReadMsg:
 		model.state = StateIdle
-		if messageTyped.Err != nil {
+		if errors.Is(messageTyped.Err, idf.ErrCancelled) {
+			model = model.appendLog(idf.LogLine{Text: "partition read cancelled", Level: idf.LogLevelWarn})
+		} else if messageTyped.Err != nil {
 			model.partitionErr = messageTyped.Err
 			model = model.appendLog(idf.LogLine{
 				Text:  "partition read failed: " + messageTyped.Err.Error(),
@@ -67,7 +70,23 @@ func (model Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 	case idf.OperationDoneMsg:
 		model.lastErr = messageTyped.Err
+		if errors.Is(messageTyped.Err, idf.ErrCancelled) {
+			model.lastErr = nil // the user's choice, not a failure
+			if model.state == StateFlashing || model.state == StateErasing {
+				model = model.appendLog(idf.LogLine{
+					Text:  "if writing had already started, the board may not boot until you flash it again",
+					Level: idf.LogLevelWarn,
+				})
+			}
+		}
 		model.state = StateIdle
+		commands = append(commands, idf.LoadProjectCmd(model.project.Path))
+
+	case idf.ProjectLoadedMsg:
+		model.project = idf.ProjectContext(messageTyped)
+
+	case idf.ToolchainReadyMsg:
+		model = model.applyToolchain(idf.ToolchainEnv(messageTyped))
 
 	case idf.TickMsg:
 		// exactly one tick loop runs for the life of the program; it only
@@ -76,7 +95,7 @@ func (model Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		commands = append(commands, idf.TickCmd())
 		if !model.isBusy() && !model.scanning {
 			model.scanning = true
-			commands = append(commands, idf.ScanDevicesCmd())
+			commands = append(commands, idf.ScanDevicesCmd(model.devices), idf.LoadProjectCmd(model.project.Path))
 		}
 
 	case spinner.TickMsg:
@@ -90,6 +109,12 @@ func (model Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 
 	if !model.isBusy() {
 		model.quitArmed = false
+		model.cancelArmed = false
+		model.cancelling = false
+	}
+	if model.state != StateMonitoring {
+		model.typing = false
+		model.typedText = ""
 	}
 	model = model.syncLogViewport()
 	return model, tea.Batch(commands...)
@@ -105,6 +130,9 @@ func (model Model) handleKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 	if keyName != "q" {
 		model.quitArmed = false
 	}
+	if keyName != "esc" {
+		model.cancelArmed = false
+	}
 
 	switch {
 	case model.tooSmall():
@@ -112,8 +140,12 @@ func (model Model) handleKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 			return model.requestQuit()
 		}
 		return model, nil
+	case model.typing:
+		return model.handleTypingKey(keyMsg)
 	case model.eraseConfirm:
 		return model.handleEraseConfirmKey(keyName)
+	case model.menuMode:
+		return model.handleMenuKey(keyName)
 	case model.partitionMode:
 		return model.handlePartitionKey(keyName)
 	case model.browserConfirm != nil:
@@ -129,6 +161,15 @@ func (model Model) handleMainKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 
 	case "q":
 		return model.requestQuit()
+
+	case "esc":
+		return model.requestCancel(), nil
+
+	case "i":
+		if model.state != StateMonitoring || model.monitorPty == nil {
+			return model.withNotice(idf.LogLevelWarn, "can't type to the device: start the monitor with m first"), nil
+		}
+		model.typing = true
 
 	case "tab", "shift+tab":
 		if model.focusedPanel == PanelLogs {
@@ -171,9 +212,8 @@ func (model Model) handleMainKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 		if model, ok := model.requireIdle("build"); !ok {
 			return model, nil
 		}
-		if !model.project.IsValid {
-			return model.withNotice(idf.LogLevelWarn,
-				"can't build: "+model.project.ValidityLabel()+". start esp-workbench in an esp-idf project folder"), nil
+		if model, ok := model.requireProject("build"); !ok {
+			return model, nil
 		}
 		return model.startOperation(StateBuilding,
 			idf.RunIDFCommand(model.project.Path, []string{"build"}, model.logChannel))
@@ -182,11 +222,17 @@ func (model Model) handleMainKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 		if model, ok := model.requireIdleWithPort("flash"); !ok {
 			return model, nil
 		}
+		if model, ok := model.requireProject("flash"); !ok {
+			return model, nil
+		}
 		return model.startOperation(StateFlashing,
 			idf.RunIDFCommand(model.project.Path, []string{"-p", model.idfPort, "flash"}, model.logChannel))
 
 	case "a":
 		if model, ok := model.requireIdleWithPort("build and flash"); !ok {
+			return model, nil
+		}
+		if model, ok := model.requireProject("build and flash"); !ok {
 			return model, nil
 		}
 		return model.startOperation(StateFlashing,
@@ -214,6 +260,16 @@ func (model Model) handleMainKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 		// same deliberate second step as flashing a binary
 		model.eraseConfirm = true
 
+	case "c":
+		if model, ok := model.requireIdle("open the project menu"); !ok {
+			return model, nil
+		}
+		if model, ok := model.requireProject("open the project menu"); !ok {
+			return model, nil
+		}
+		model.menuMode = true
+		model.menuCursor = 0
+
 	case "x":
 		if model, ok := model.requireIdle("browse binaries"); !ok {
 			return model, nil
@@ -236,7 +292,7 @@ func (model Model) handleMainKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
 		}
 		model.scanning = true
 		model = model.appendLog(idf.LogLine{Text: "→ scanning devices...", Level: idf.LogLevelSystem})
-		return model, idf.ScanDevicesCmd()
+		return model, tea.Batch(idf.ScanDevicesCmd(nil), idf.LoadProjectCmd(model.project.Path))
 
 	case "l":
 		model.logs = nil
@@ -271,7 +327,7 @@ func (model Model) handleEraseConfirmKey(keyName string) (Model, tea.Cmd) {
 			return model, nil
 		}
 		return model.startOperation(StateErasing,
-			idf.RunIDFCommand(model.project.Path, []string{"-p", model.idfPort, "erase-flash"}, model.logChannel))
+			idf.EraseFlashCmd(model.idfPort, model.logChannel))
 	case "esc", "n", "q":
 		model.eraseConfirm = false
 		return model.withNotice(idf.LogLevelSystem, "erase cancelled. nothing was changed"), nil
@@ -397,7 +453,7 @@ func (model Model) applyDirLoaded(msg idf.DirLoadedMsg) Model {
 	// an operation may have started between pressing x and the directory
 	// arriving; opening the browser now would allow a second, concurrent
 	// write to the device
-	if model.isBusy() {
+	if model.isBusy() || model.menuMode {
 		return model
 	}
 	if msg.Err != nil {
@@ -454,11 +510,71 @@ func (model Model) applyScan(devices []idf.Device) Model {
 	return model
 }
 
+func (model Model) applyToolchain(toolchain idf.ToolchainEnv) Model {
+	if toolchain.Err != nil {
+		return model.appendLog(idf.LogLine{Text: toolchain.Err.Error(), Level: idf.LogLevelError})
+	}
+	text := "using " + toolchain.Version
+	if toolchain.ExportScript != "" {
+		text += ", activated from " + toolchain.ExportScript
+	}
+	return model.appendLog(idf.LogLine{Text: text, Level: idf.LogLevelSystem})
+}
+
 // Moves into a busy state and (re)starts the spinner.
 func (model Model) startOperation(state AppState, command tea.Cmd) (Model, tea.Cmd) {
 	model.state = state
 	model.lastErr = nil
 	return model, tea.Batch(command, model.spinner.Tick)
+}
+
+func (model Model) requestCancel() Model {
+	switch {
+	case !model.isBusy():
+		return model
+	case model.state == StateMonitoring:
+		return model.withNotice(idf.LogLevelSystem, "press m to stop the monitor")
+	case model.cancelling:
+		return model.withNotice(idf.LogLevelSystem, "already cancelling")
+	case !model.cancelArmed:
+		model.cancelArmed = true
+		text := fmt.Sprintf("press esc again to cancel %s, or any other key to continue", model.state)
+		if model.state == StateFlashing || model.state == StateErasing {
+			text += ". the board may not boot until you flash it again"
+		}
+		return model.withNotice(idf.LogLevelWarn, text)
+	}
+	model.cancelArmed = false
+	if !idf.CancelOperation() {
+		return model.withNotice(idf.LogLevelSystem, "it is still starting. press esc again in a moment")
+	}
+	model.cancelling = true
+	return model
+}
+
+// While typing, every key belongs to the text except enter and esc.
+func (model Model) handleTypingKey(keyMsg tea.KeyMsg) (Model, tea.Cmd) {
+	switch keyMsg.Type {
+	case tea.KeyEsc:
+		model.typing = false
+		model.typedText = ""
+	case tea.KeyEnter:
+		line := model.typedText
+		model.typedText = ""
+		return model, idf.SendToMonitorCmd(model.monitorPty, line, model.logChannel)
+	case tea.KeyBackspace:
+		if runes := []rune(model.typedText); len(runes) > 0 {
+			model.typedText = string(runes[:len(runes)-1])
+		}
+	case tea.KeyCtrlU:
+		model.typedText = ""
+	case tea.KeyRunes, tea.KeySpace:
+		if !keyMsg.Alt {
+			// a paste can contain newlines and control characters
+			model.typedText += stripControl(string(keyMsg.Runes))
+		}
+	}
+	return model, nil
 }
 
 func (model Model) requestQuit() (Model, tea.Cmd) {
@@ -481,6 +597,14 @@ func (model Model) requireIdle(action string) (Model, bool) {
 		text = fmt.Sprintf("can't %s while monitoring. press m to stop the monitor first", action)
 	}
 	return model.withNotice(idf.LogLevelWarn, text), false
+}
+
+func (model Model) requireProject(action string) (Model, bool) {
+	if model.project.IsValid {
+		return model, true
+	}
+	return model.withNotice(idf.LogLevelWarn,
+		"can't "+action+": "+model.project.ValidityLabel()+". start esp-workbench in an esp-idf project folder"), false
 }
 
 func (model Model) requireIdleWithPort(action string) (Model, bool) {

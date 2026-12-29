@@ -1,7 +1,9 @@
 package espworkbench
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -73,8 +75,17 @@ func ReadPartitionTableCmd(port string) tea.Cmd {
 			fmt.Sprintf("0x%x", partitionTableSize),
 			tmpPath,
 		)
-		if out, err := readCmd.CombinedOutput(); err != nil {
-			return PartitionsReadMsg{Err: fmt.Errorf("failed to read partition table from device: %v\n%s", err, lastLines(string(out), 4))}
+		var out bytes.Buffer
+		readCmd.Stdout, readCmd.Stderr = &out, &out
+		reading, err := startProcess(readCmd)
+		if err == nil {
+			err = reading.wait()
+		}
+		if errors.Is(err, ErrCancelled) {
+			return PartitionsReadMsg{Err: err}
+		}
+		if err != nil {
+			return PartitionsReadMsg{Err: fmt.Errorf("failed to read partition table from device: %v\n%s", err, lastLines(out.String(), 4))}
 		}
 
 		data, err := os.ReadFile(tmpPath)

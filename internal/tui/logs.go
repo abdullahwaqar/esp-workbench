@@ -16,20 +16,29 @@ const tabWidth = 8
 var (
 	// CSI (colors, cursor moves), OSC (titles, hyperlinks) and any other
 	// two-byte escape. Tool output is restyled by level, so all are dropped.
-	csiSequence   = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	oscSequence   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	otherEscape   = regexp.MustCompile(`\x1b[@-Z\\-_]`)
-	progressShape = regexp.MustCompile(`\(\s*\d{1,3}\s*%\)\s*$`)
+	csiSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	oscSequence = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	otherEscape = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+
+	// Output that redraws in place on a real terminal: esptool v4
+	// "Writing at 0x... (42 %)", esptool v5 "Writing at 0x... 42.0%
+	// 1234/5678 bytes...", and ninja's "[12/900] Building ...".
+	progressShapes = []*regexp.Regexp{
+		regexp.MustCompile(`\(\s*\d{1,3}\s*%\)\s*$`),
+		regexp.MustCompile(`\d{1,3}(?:\.\d+)?%\s+\d+/\d+ bytes`),
+		regexp.MustCompile(`^\[\d+/\d+\] `),
+	}
 )
 
 // Adds a line to the history and refreshes the viewport. Consecutive
 // progress redraws ("Writing at 0x... (42 %)") replace each other so a
-// flash shows one live progress line rather than a hundred.
+// flash or build shows one live progress line, and a full rebuild's
+// thousand steps don't push its warnings out of the history.
 func (model Model) appendLog(logLine idf.LogLine) Model {
 	// copy on write: Model is passed by value, and two copies must never
 	// share (and silently edit) one backing array
 	logs := slices.Clone(model.logs)
-	if n := len(logs); n > 0 && isProgressLine(logLine.Text) && isProgressLine(logs[n-1].Text) {
+	if n := len(logs); n > 0 && progressKind(logLine.Text) >= 0 && progressKind(logLine.Text) == progressKind(logs[n-1].Text) {
 		logs[n-1] = logLine
 	} else {
 		logs = append(logs, logLine)
@@ -41,8 +50,10 @@ func (model Model) appendLog(logLine idf.LogLine) Model {
 	return model.refreshLogContent()
 }
 
-func isProgressLine(text string) bool {
-	return progressShape.MatchString(sanitizeLogText(text))
+// Index into progressShapes, or -1 for ordinary output.
+func progressKind(text string) int {
+	text = sanitizeLogText(text)
+	return slices.IndexFunc(progressShapes, func(shape *regexp.Regexp) bool { return shape.MatchString(text) })
 }
 
 // Re-renders the log content, keeping the reader's place: the view follows
@@ -114,6 +125,11 @@ func wrapLine(text string, width int) []string {
 	for _, piece := range strings.Split(text, "\n") {
 		if width <= 0 || piece == "" {
 			lines = append(lines, piece)
+			continue
+		}
+		// wrapped table rows are unreadable; cut them so columns line up
+		if strings.ContainsAny(piece, "│┃┌├└┏┡") {
+			lines = append(lines, ansi.Truncate(piece, width, ellipsis))
 			continue
 		}
 		lines = append(lines, strings.Split(ansi.Wrap(piece, width, ""), "\n")...)

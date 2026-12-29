@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -22,6 +23,10 @@ var (
 	// ESP-IDF log lines look like "E (1234) tag: message", optionally wrapped
 	// in color codes. The level letter is far more reliable than keywords.
 	espLogPrefix = regexp.MustCompile(`^\s*([EWIDV]) \(\d+\)`)
+
+	// ninja's "[12/900] Building C object ..." steps. File names in them
+	// often contain words like "error", which say nothing about the result.
+	buildStep = regexp.MustCompile(`^\[\d+/\d+\] `)
 
 	errorWords   = regexp.MustCompile(`\b(error|errors|failed|failure|fatal)\b`)
 	warnWords    = regexp.MustCompile(`\b(warning|warnings|warn)\b`)
@@ -40,6 +45,10 @@ func classifyLog(line string) LogLevel {
 		default:
 			return LogLevelInfo
 		}
+	}
+
+	if buildStep.MatchString(plain) {
+		return LogLevelInfo
 	}
 
 	lowerLine := strings.ToLower(plain)
@@ -146,7 +155,8 @@ func runStreaming(cmd *exec.Cmd, toolName string, successText string, logChannel
 		return OperationDoneMsg{Err: err}
 	}
 
-	if err := cmd.Start(); err != nil {
+	running, err := startProcess(cmd)
+	if err != nil {
 		logChannel <- LogLine{Text: "failed to start " + toolName + ": " + err.Error(), Level: LogLevelError}
 		return OperationDoneMsg{Err: err}
 	}
@@ -161,8 +171,10 @@ func runStreaming(cmd *exec.Cmd, toolName string, successText string, logChannel
 	<-done
 	<-done
 
-	err = cmd.Wait()
-	if err != nil {
+	err = running.wait()
+	if errors.Is(err, ErrCancelled) {
+		logChannel <- LogLine{Text: toolName + " cancelled", Level: LogLevelWarn}
+	} else if err != nil {
 		logChannel <- LogLine{
 			Text:  fmt.Sprintf("%s exited with an error (%v). check the output above for the cause.", toolName, err),
 			Level: LogLevelError,
@@ -171,6 +183,66 @@ func runStreaming(cmd *exec.Cmd, toolName string, successText string, logChannel
 		logChannel <- LogLine{Text: successText, Level: LogLevelSuccess}
 	}
 	return OperationDoneMsg{Err: err}
+}
+
+// How long an unfinished line may sit before it is shown as is.
+const partialLineDelay = 300 * time.Millisecond
+
+// Like streamOutput, but also shows text that isn't followed by a newline.
+// Firmware waiting for input prints prompts such as "name: " that way.
+func streamLive(r io.Reader, logChannel chan<- LogLine) {
+	chunks := make(chan []byte)
+	go func() {
+		defer close(chunks)
+		for {
+			chunk := make([]byte, 4096)
+			n, err := r.Read(chunk)
+			if n > 0 {
+				chunks <- chunk[:n]
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var pending []byte
+	emit := func(line []byte) {
+		logChannel <- LogLine{Text: string(line), Level: classifyLog(string(line))}
+	}
+	// emits complete lines, and with flush also what is left over
+	drain := func(flush bool) {
+		for len(pending) > 0 {
+			advance, line, _ := scanLinesOrCR(pending, flush)
+			if advance == 0 {
+				break
+			}
+			pending = pending[advance:]
+			if line != nil {
+				emit(line)
+			}
+		}
+	}
+
+	timer := time.NewTimer(partialLineDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case chunk, ok := <-chunks:
+			if !ok {
+				drain(true)
+				return
+			}
+			pending = append(pending, chunk...)
+			drain(len(pending) > maxLogLineBytes)
+			timer.Reset(partialLineDelay)
+		case <-timer.C:
+			// colour codes on their own are not worth a line
+			if len(ansiSequence.ReplaceAll(pending, nil)) > 0 {
+				drain(true)
+			}
+		}
+	}
 }
 
 func WaitForLog(channel chan LogLine) tea.Cmd {
@@ -191,9 +263,19 @@ func portFromArgs(args []string) string {
 }
 
 func RunIDFCommand(projectPath string, args []string, logChannel chan LogLine) tea.Cmd {
+	return runTool("idf.py", projectPath, args, logChannel)
+}
+
+// Erases the whole chip. Uses esptool directly because idf.py erase-flash
+// only works inside a project, and configures its build folder first.
+func EraseFlashCmd(port string, logChannel chan LogLine) tea.Cmd {
+	return runTool("esptool.py", "", []string{"--port", port, "erase_flash"}, logChannel)
+}
+
+func runTool(name string, dir string, args []string, logChannel chan LogLine) tea.Cmd {
 	return func() tea.Msg {
 		logChannel <- LogLine{
-			Text:  fmt.Sprintf("$ idf.py %s", strings.Join(args, " ")),
+			Text:  fmt.Sprintf("$ %s %s", name, strings.Join(args, " ")),
 			Level: LogLevelSystem,
 		}
 
@@ -203,8 +285,30 @@ func RunIDFCommand(projectPath string, args []string, logChannel chan LogLine) t
 			}
 		}
 
+		cmd := Toolchain().Command(name, args...)
+		cmd.Dir = dir
+		return runStreaming(cmd, name, "operation completed", logChannel)
+	}
+}
+
+// Runs a full-screen idf.py command such as menuconfig by handing it the
+// terminal until it exits.
+func RunInteractiveIDFCmd(projectPath string, args []string, logChannel chan LogLine) tea.Cmd {
+	return func() tea.Msg {
+		command := "idf.py " + strings.Join(args, " ")
+		logChannel <- LogLine{Text: "$ " + command, Level: LogLevelSystem}
+
+		// built inside the command because finding the toolchain can block
 		cmd := Toolchain().Command("idf.py", args...)
 		cmd.Dir = projectPath
-		return runStreaming(cmd, "idf.py", "operation completed", logChannel)
+		return tea.ExecProcess(cmd, func(err error) tea.Msg {
+			// its output went to the terminal, not the log
+			if err != nil {
+				logChannel <- LogLine{Text: fmt.Sprintf("%s exited with an error (%v)", command, err), Level: LogLevelError}
+			} else {
+				logChannel <- LogLine{Text: command + " closed", Level: LogLevelSuccess}
+			}
+			return OperationDoneMsg{Err: err}
+		})()
 	}
 }

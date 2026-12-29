@@ -21,8 +21,8 @@ TUI for ESP32 development with ESP-IDF.
 ## Prerequisites
 
 - Go 1.24.2+ (to build from source)
-- ESP-IDF installed with `idf.py` in `$PATH`
-- `esptool.py` in `$PATH` (bundled with ESP-IDF)
+- ESP-IDF, either activated (`idf.py` in `$PATH`) or installed where esp-workbench can find and activate it: `$IDF_PATH`, an ESP-IDF Installation Manager (EIM) install, `~/esp/esp-idf`, `~/esp-idf` or `/opt/esp-idf`
+- `esptool.py` in `$PATH` (bundled with ESP-IDF, v4 or v5)
 - Linux or macOS (the serial monitor uses a pseudo-terminal via `github.com/creack/pty`, which has no Windows implementation — build/flash/erase still work on Windows, monitor does not)
 
 ## Building
@@ -81,7 +81,10 @@ esp-workbench --version
 | `f`                    | Flash (`idf.py -p <port> flash`)                                   |
 | `a`                    | Build + Flash in one shot                                          |
 | `m`                    | Start serial monitor; press again to stop                          |
+| `i`                    | Type to the device while the monitor runs                           |
+| `esc`                  | Cancel the running operation (press twice)                         |
 | `e`                    | Erase entire flash (asks first, `enter` to erase, `esc` to cancel) |
+| `c`                    | Project menu: clean, full clean, menuconfig, size and more         |
 | `x`                    | Browse and flash an existing binary                                |
 | `p`                    | Read and visualize the device's partition table                    |
 | `r`                    | Rescan devices                                                     |
@@ -103,11 +106,35 @@ nothing is selected until you pick one, because `f` flashes without asking.
 If the active board is unplugged it's dropped from the target, so flash and
 erase can never point at a port that's gone.
 
+Identifying a chip resets the board, so each port is probed once, when it
+first appears. If you swap boards on the same port, press `r` to probe again.
+
 ### Terminal size
 
 The layout needs at least 80×16. In a smaller window esp-workbench shows a
 resize message and ignores every key except `q`. Colors adapt to light and
 dark terminal backgrounds.
+
+### Project menu (`c`)
+
+Runs other `idf.py` commands on the detected project. Choose with `up/down`
+and press `enter`; the panel shows the exact command first.
+
+| Entry                      | Command                                       |
+| -------------------------- | --------------------------------------------- |
+| full clean + build         | `idf.py fullclean build`                      |
+| clean                      | `idf.py clean`                                |
+| full clean                 | `idf.py fullclean`                            |
+| full clean + build + flash | `idf.py -p <port> fullclean build flash`      |
+| flash app only             | `idf.py -p <port> app-flash`                  |
+| menuconfig                 | `idf.py menuconfig` (takes over the terminal) |
+| set target                 | `idf.py set-target <chip>`, chosen from a list |
+| reconfigure                | `idf.py reconfigure`                          |
+| size / size by component   | `idf.py size` / `idf.py size-components`      |
+| merge into one .bin        | `idf.py merge-bin`                            |
+
+`set target` clears the build folder and creates a new `sdkconfig`; ESP-IDF
+keeps the previous one as `sdkconfig.old`.
 
 ### Serial monitor (`m`)
 
@@ -123,9 +150,18 @@ monitor, erase) is active, and resumes once you're back to idle. This
 avoids intermittent chip-detection probes contending with the monitor (or
 flasher) for exclusive access to the port.
 
-Note: the monitor's own interactive shortcuts (Ctrl+T menu, etc.) aren't
-forwarded, since keyboard input isn't wired into the pty — only its output
-is captured. `m` to stop is the supported way to end a session.
+Press `i` to type to the device: `enter` sends the line, `esc` stops typing.
+This is for firmware that reads input, such as an ESP-IDF console (`esp>`)
+or a setup prompt. The monitor's own shortcuts (Ctrl+T menu, etc.) aren't
+forwarded.
+
+### Cancelling
+
+Press `esc` twice to cancel a running operation. The tool and everything it
+started (cmake, ninja, compilers) gets the same interrupt as Ctrl+C, and is
+killed if it hasn't stopped after 5 seconds. Quitting stops it as well.
+Cancelling a flash or erase can leave the board unable to boot until you
+flash it again.
 
 ### Flash an existing binary (`x`)
 
@@ -157,9 +193,10 @@ re-read, `esc` to go back.
 
 ## Project Detection
 
-esp-workbench reads the project directory at startup and displays:
+esp-workbench reads the project directory at startup, after every operation
+and every few seconds while idle, and displays:
 
-- **target chip** — from `sdkconfig` `CONFIG_IDF_TARGET` (most reliable), falling back to `CMakeLists.txt`
+- **target chip** — from `sdkconfig` `CONFIG_IDF_TARGET` (most reliable), falling back to `sdkconfig.defaults`, then `CMakeLists.txt`
 - **configured / not configured** — whether `sdkconfig` exists (i.e. `idf.py menuconfig` has been run)
 - **component count** — number of subdirectories in `components/` that contain a `CMakeLists.txt`
 - **partition table** — name of any `*partition*.csv` found in the project root

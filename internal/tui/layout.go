@@ -34,10 +34,10 @@ type panelLayout struct {
 	tooSmall bool
 }
 
-// A "wide mode" swaps the command list for the file browser, the flash
+// A "wide mode" swaps the command list for the project menu, the file browser, the flash
 // confirmation or the partition view, which need more columns.
 func (model Model) wideMode() bool {
-	return model.browserMode || model.partitionMode || model.browserConfirm != nil
+	return model.menuMode || model.browserMode || model.partitionMode || model.browserConfirm != nil
 }
 
 func (model Model) tooSmall() bool {
